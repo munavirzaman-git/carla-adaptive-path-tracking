@@ -8,6 +8,16 @@ real wet or icy roads. The skid-pad calibration (skidpad.py) maps scale -> measu
 """
 from dataclasses import dataclass
 
+import numpy as np
+
+# skid-pad calibration: CARLA tire_friction -> measured lateral grip mu [g]
+_TF = [0.14, 0.28, 0.52, 1.05, 3.50]
+_MU = [0.21, 0.42, 0.81, 1.34, 2.24]
+
+
+def mu_from_tire_friction(tf):
+    return float(np.interp(tf, _TF, _MU))
+
 
 @dataclass
 class Scenario:
@@ -23,6 +33,8 @@ class Scenario:
     weather: str = "ClearNoon"        # carla.WeatherParameters preset name
     thr_max: float = 0.8              # throttle cap (crude traction control on low grip)
     brake_max: float = 1.0            # brake cap (avoid lock-up on low grip)
+    # local low-grip patches: (s_center [m] or None = sharpest corner, half length [m], tire_friction)
+    friction_patches: tuple = ()
 
 
 SCENARIOS = {sc.name: sc for sc in [
@@ -53,4 +65,22 @@ SCENARIOS = {sc.name: sc for sc in [
              brake_max=0.3, weather="WetCloudySunset"),                               # mu ~ 0.25
 ]}
 
-STUDY_SCENARIOS = [n for n in SCENARIOS if n not in ("wet_real", "snow_real")]
+# --- local grip changes (friction estimation study) -------------------------------------
+# CARLA friction triggers on the sharpest corner of the route; outside the patch: default grip.
+for _sc in [
+    Scenario("ice_corner", v_max_kmh=40, friction_patches=((None, 25.0, 0.15),),
+             weather="WetCloudySunset"),                                   # patch mu ~ 0.22 g
+    Scenario("wet_corner_push", v_max_kmh=50, a_lat_max=4.5, friction_patches=((None, 25.0, 0.30),),
+             weather="HardRainNoon"),                                      # patch mu ~ 0.45 g
+    # long patches: the low grip starts ~45 m before the corner, so early detection has time to act
+    Scenario("ice_corner_long", v_max_kmh=40, friction_patches=((None, 45.0, 0.15),),
+             weather="WetCloudySunset"),
+    Scenario("wet_corner_long", v_max_kmh=50, a_lat_max=4.5, friction_patches=((None, 45.0, 0.30),),
+             weather="HardRainNoon"),
+]:
+    SCENARIOS[_sc.name] = _sc
+FRICTION_SCENARIOS = ["nominal", "dry_push", "steer_map_error", "ice_corner", "wet_corner_push",
+                      "ice_corner_long", "wet_corner_long"]
+
+STUDY_SCENARIOS = [n for n in SCENARIOS if n not in ("wet_real", "snow_real", "ice_corner", "wet_corner_push",
+                                                      "ice_corner_long", "wet_corner_long")]

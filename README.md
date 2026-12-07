@@ -249,6 +249,10 @@ python record_demo.py -s combined -c stanley adaptive_mrac_rob_prev     # your o
 ├── skidpad.py           tire_friction -> measured lateral grip
 ├── make_figures.py      analysis figures and tables -> results/final/
 ├── make_animations.py   banner, route map, scoreboard and animated GIFs -> media/
+├── friction_estimator.py  grip-loss monitor (dry response map + residual ratio)
+├── envelope.py         grip-aware speed envelope: reactive and probing
+├── calibrate_tyre_map.py, plot_friction.py, plot_envelope.py  friction calibration and figures
+├── docs/FRICTION.md     friction-awareness write-up
 ├── docs/METHOD.md       conventions, derivation, robust redesign, grip calibration
 ├── media/               images, GIFs and videos shown in this README
 └── results/             summary.csv, reference route, final figures and tables

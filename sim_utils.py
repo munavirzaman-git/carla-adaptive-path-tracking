@@ -104,3 +104,61 @@ def draw_path(world, path, every=6, life=900.0):
         world.debug.draw_point(carla.Location(x=float(path.x[i]), y=float(-path.y[i]),
                                               z=float(path.z[i]) + 0.3),
                                size=0.06, color=carla.Color(0, 200, 255), life_time=life)
+
+
+# ----------------------------------------------------------------------------- friction patches
+def friction_patch_box(path, s_center, half_len, margin=6.0):
+    """Oriented box (right-handed frame) covering the path from s_center - half_len to
+    s_center + half_len, aligned with the path heading at s_center.
+    Returns dict(cx, cy, cz, yaw, ex, ey): centre, heading and HALF extents [m]."""
+    import numpy as np
+    i = int(np.searchsorted(path.s, s_center))
+    yaw = float(path.psi[i])
+    sel = (path.s >= s_center - half_len) & (path.s <= s_center + half_len)
+    px, py = path.x[sel], path.y[sel]
+    c, s = math.cos(yaw), math.sin(yaw)
+    u = (px - path.x[i]) * c + (py - path.y[i]) * s           # along the heading
+    w = -(px - path.x[i]) * s + (py - path.y[i]) * c          # across the heading
+    uc, wc = 0.5 * (u.min() + u.max()), 0.5 * (w.min() + w.max())
+    return dict(cx=float(path.x[i] + uc * c - wc * s), cy=float(path.y[i] + uc * s + wc * c),
+                cz=float(path.z[i]), yaw=yaw,
+                ex=float(0.5 * (u.max() - u.min()) + margin), ey=float(0.5 * (w.max() - w.min()) + margin))
+
+
+def in_patch(box, x, y):
+    c, s = math.cos(box["yaw"]), math.sin(box["yaw"])
+    u = (x - box["cx"]) * c + (y - box["cy"]) * s
+    w = -(x - box["cx"]) * s + (y - box["cy"]) * c
+    return abs(u) <= box["ex"] and abs(w) <= box["ey"]
+
+
+def spawn_friction_patch(world, box, tire_friction, draw=True, life=900.0):
+    """CARLA friction trigger: every wheel inside the box gets tire_friction (CARLA restores the
+    default 3.5 when the car leaves). Extents are given to CARLA in cm (half extents)."""
+    bp = world.get_blueprint_library().find("static.trigger.friction")
+    bp.set_attribute("friction", str(float(tire_friction)))
+    bp.set_attribute("extent_x", str(box["ex"] * 100.0))
+    bp.set_attribute("extent_y", str(box["ey"] * 100.0))
+    bp.set_attribute("extent_z", "500.0")
+    tf = carla.Transform(carla.Location(x=box["cx"], y=-box["cy"], z=box["cz"] + 1.0),
+                         carla.Rotation(yaw=-math.degrees(box["yaw"])))
+    actor = world.spawn_actor(bp, tf)
+    if draw:
+        world.debug.draw_box(carla.BoundingBox(tf.location, carla.Vector3D(box["ex"], box["ey"], 0.6)),
+                             tf.rotation, 0.12, carla.Color(110, 200, 255), life)
+    return actor
+
+
+def read_wheel_angle(vehicle, fallback):
+    """Actual front road-wheel angle [rad] (mean of FL/FR, sign as CARLA reports; the friction
+    estimator only uses its magnitude). Falls back to the commanded angle if unavailable."""
+    try:
+        fl = vehicle.get_wheel_steer_angle(carla.VehicleWheelLocation.FL_Wheel)
+        fr = vehicle.get_wheel_steer_angle(carla.VehicleWheelLocation.FR_Wheel)
+        return math.radians(0.5 * (fl + fr))
+    except (AttributeError, RuntimeError):
+        return fallback
+
+
+def wheel_tire_friction(vehicle):
+    return vehicle.get_physics_control().wheels[0].tire_friction

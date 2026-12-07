@@ -22,13 +22,20 @@ import carla
 import config as C
 from controllers import ALL_NAMES, SpeedPI, make_controller
 from reference_path import ReferencePath, build_reference
-from scenarios import SCENARIOS, STUDY_SCENARIOS
+from envelope import Envelope, set_adaptation
+from friction_estimator import FrictionEstimator, GripMonitor
+from scenarios import SCENARIOS, STUDY_SCENARIOS, mu_from_tire_friction
 from sim_utils import (configure_physics, connect, delta_to_carla_steer, draw_path, enable_sync,
-                       follow_spectator, load_town, measure_geometry, read_state, spawn_vehicle)
+                       follow_spectator, friction_patch_box, in_patch, load_town, measure_geometry,
+                       read_state, read_wheel_angle, spawn_friction_patch, spawn_vehicle,
+                       wheel_tire_friction)
 from vehicle_state import with_pose, wrap
 
 FIELDS = ["t", "s", "x", "y", "v", "v_ref", "e_y", "e_y_rear", "e_psi_deg",
-          "delta_deg", "steer", "ay", "theta", "sigma", "solve_ms"]
+          "delta_deg", "steer", "ay", "theta", "sigma", "solve_ms",
+          "wheel_deg", "mu_hat", "mu_used", "fe_ident", "fe_theta", "in_patch", "mu_true",
+          "grip_ratio", "fe_rho", "fe_excited", "v_cap", "probe_deg"]
+TYRE_MAP = os.path.join(C.RESULTS_DIR, "tyre_map.json")
 
 
 def get_reference(world, args):
@@ -43,14 +50,33 @@ def get_reference(world, args):
     return path
 
 
-def run_one(world, path, ctrl_name, sc, rng, spectator=False, gains=None, hook=None):
+def patch_boxes(path, sc):
+    """Resolve a scenario's friction patches to oriented boxes; s_center None = sharpest corner."""
+    boxes = []
+    for s_c, half, tf in sc.friction_patches:
+        if s_c is None:
+            lo, hi = np.searchsorted(path.s, 100.0), np.searchsorted(path.s, path.length - 100.0)
+            s_c = float(path.s[lo + int(np.argmax(np.abs(path.kappa[lo:hi])))])
+        b = friction_patch_box(path, s_c, half)
+        b.update(s_center=s_c, tire_friction=tf, mu=mu_from_tire_friction(tf))
+        boxes.append(b)
+    return boxes
+
+
+def run_one(world, path, ctrl_name, sc, rng, spectator=False, gains=None, hook=None, envelope="none"):
     """One run. hook(vehicle, state, row, info) is called every control step (used by
     record_demo.py to attach a camera); returning True stops the run early."""
     world.set_weather(getattr(carla.WeatherParameters, sc.weather))
     vprof = path.speed_profile(sc.v_max_kmh / 3.6, sc.a_lat_max)
     veh = spawn_vehicle(world, C.VEHICLE_BP, path.x[0], path.y[0], path.z[0], path.psi[0])
     rows, status = [], "timeout"
+    patches, boxes = [], patch_boxes(path, sc)
+    mu_base = mu_from_tire_friction(3.5 * sc.friction_scale)
     try:
+        for b in boxes:
+            patches.append(spawn_friction_patch(world, b, b["tire_friction"]))
+            print(f"  [patch] tire_friction {b['tire_friction']:.2f} (mu ~{b['mu']:.2f} g) around s = "
+                  f"{b['s_center']:.0f} m, box {2 * b['ex']:.0f} x {2 * b['ey']:.0f} m")
         for _ in range(30):  # let it drop and settle
             veh.apply_control(carla.VehicleControl(brake=1.0, hand_brake=True))
             world.tick()
@@ -60,6 +86,16 @@ def run_one(world, path, ctrl_name, sc, rng, spectator=False, gains=None, hook=N
         dmax = math.radians(min(C.MAX_STEER_DEG, geom.max_wheel_steer_deg))
         ctrl = make_controller(ctrl_name, geom.wheelbase, dmax, **(gains or {}))  # nominal model only
         pi = SpeedPI(thr_max=sc.thr_max, brake_max=sc.brake_max)
+        # observer only (does not act yet): residual monitor on CARLA's calibrated dry map if
+        # available (python calibrate_tyre_map.py), otherwise the shape-based estimator
+        fe = GripMonitor.from_file(TYRE_MAP) if os.path.exists(TYRE_MAP) else FrictionEstimator(theta_0=3.1, mu_prior=0.9)
+        was_in, check_at, step = False, None, 0
+        env = Envelope(path, mode=envelope, monitor=fe, delta_max=dmax) if envelope != "none" else None
+        t_still = 0.0
+        if env is not None and not isinstance(fe, GripMonitor):
+            raise SystemExit("--envelope needs results/tyre_map.json (python calibrate_tyre_map.py)")
+        fe_out = dict(mu_hat=2.24, loss=0.0, excited=0.0, rho=1.0)
+        v_cap, probe, brake_cap = np.inf, 0.0, 1.0
         delay = deque([0.0] * sc.steer_delay_steps)
         idx_m = idx_t = 0
         t, yaw_sd = 0.0, math.radians(sc.yaw_noise_deg)
@@ -76,12 +112,28 @@ def run_one(world, path, ctrl_name, sc, rng, spectator=False, gains=None, hook=N
                                  st.psi + rng.normal(0, yaw_sd), geom)
             idx_m, _ = path.project(meas.xr, meas.yr, idx_m)
 
+            if env is not None:                 # grip-aware envelope on top of the lateral controller
+                v_cap, probe, brake_cap, adapt_on, _ = env.step(t, meas.v, idx_m, fe_out, C.DT)
+                set_adaptation(ctrl, adapt_on)
             delta, info = ctrl.compute(meas, path, idx_m, C.DT)
+            delta = delta + probe
             delay.append(delta)
             delta_applied = delay.popleft()   # pure transport delay (0 steps -> passthrough)
-            thr, brk = pi.step(vprof[idx_m], meas.v, C.DT)
+            thr, brk = pi.step(min(vprof[idx_m], v_cap), meas.v, C.DT)
+            brk = min(brk, brake_cap)
             steer = delta_to_carla_steer(delta_applied, geom)
             veh.apply_control(carla.VehicleControl(throttle=float(thr), steer=float(steer), brake=float(brk)))
+
+            # friction estimation from yaw rate, speed and the ACTUAL road-wheel angle
+            d_act = read_wheel_angle(veh, delta_applied)
+            fe_out = fe.update(st.v, st.r, d_act, C.DT)
+            inside = next((b for b in boxes if in_patch(b, st.x, st.y)), None)
+            step += 1
+            if (inside is not None) != was_in:          # verify the trigger really changed the tyres
+                was_in, check_at = inside is not None, step + 4
+            if check_at == step:
+                print(f"  [patch] {'inside' if was_in else 'left'} at t = {t:.1f} s: "
+                      f"wheel tire_friction now {wheel_tire_friction(veh):.2f}")
 
             # cross-track at the vehicle centre; heading error at the rear axle, where heading and
             # velocity coincide in the kinematic model (no sideslip offset in corners)
@@ -92,7 +144,13 @@ def run_one(world, path, ctrl_name, sc, rng, spectator=False, gains=None, hook=N
                              e_y=e_y, e_y_rear=e_y_rear, e_psi_deg=math.degrees(e_psi),
                              delta_deg=math.degrees(delta_applied), steer=steer, ay=st.ay,
                              theta=info.get("theta", np.nan), sigma=info.get("sigma", np.nan),
-                             solve_ms=info.get("solve_ms", np.nan)))
+                             solve_ms=info.get("solve_ms", np.nan), wheel_deg=math.degrees(d_act),
+                             mu_hat=fe_out["mu_hat"], mu_used=fe_out["mu_used"], fe_ident=fe_out["ident"],
+                             fe_theta=fe_out["theta"], in_patch=float(inside is not None),
+                             mu_true=inside["mu"] if inside is not None else mu_base,
+                             grip_ratio=fe_out.get("grip_ratio", np.nan), fe_rho=fe_out.get("rho", np.nan),
+                             fe_excited=fe_out.get("excited", np.nan),
+                             v_cap=v_cap if np.isfinite(v_cap) else np.nan, probe_deg=math.degrees(probe)))
             if spectator:
                 follow_spectator(world, veh)
             if hook is not None and hook(veh, st, rows[-1], info):
@@ -101,11 +159,17 @@ def run_one(world, path, ctrl_name, sc, rng, spectator=False, gains=None, hook=N
             if idx_t >= path.n - 8:
                 status = "completed"
                 break
+            t_still = t_still + C.DT if (env is not None and st.v < 0.3 and t > 5.0) else 0.0
+            if t_still > 3.0:                    # the envelope brought the car to a safe stop
+                status = "stopped_safe"
+                break
             if abs(e_y) > C.OFFTRACK_LIMIT:
                 status = "off_track"
                 break
     finally:
         veh.destroy()
+        for p in patches:
+            p.destroy()
         world.tick()
     return rows, status
 
@@ -126,7 +190,36 @@ def summarize(rows, status, path, ctrl_name, sc):
         final_theta=a["theta"][-1],
         mean_solve_ms=np.nanmean(a["solve_ms"]) if np.isfinite(a["solve_ms"]).any() else np.nan,
         max_solve_ms=np.nanmax(a["solve_ms"]) if np.isfinite(a["solve_ms"]).any() else np.nan,
+        **friction_metrics(a),
     )
+
+
+def friction_metrics(a):
+    """Estimator quality: detection delay and accuracy on patches, false low-grip alarms elsewhere."""
+    ins = a["in_patch"] > 0
+    out = dict(fe_final_theta=a["fe_theta"][-1])
+    first_in = int(np.argmax(ins)) if ins.any() else len(ins)
+    before = np.arange(len(ins)) < first_in                     # dry road before any patch
+    out["fe_false_low_pct"] = 100 * np.mean(a["fe_ident"][before] > 0) if before.any() else np.nan
+    if ins.any():
+        hit = ins & (a["fe_ident"] > 0)
+        out["patch_mu_true"] = a["mu_true"][ins][0]
+        out["patch_mu_hat_min"] = a["mu_hat"][ins].min()
+        entry_t = np.maximum.accumulate(np.where(ins & ~np.r_[False, ins[:-1]], a["t"], -np.inf))
+        settled = ins & (a["t"] > entry_t + 0.5)                     # skip filter lag after each entry
+        out["patch_peak_use"] = a["mu_used"][settled].max() if settled.any() else np.nan
+        exc = ins & (np.nan_to_num(a["fe_excited"], nan=1.0) > 0)
+        t0 = a["t"][np.argmax(exc)] if exc.any() else a["t"][first_in]       # first turn-in on the patch
+        out["patch_detect_s"] = a["t"][np.argmax(hit)] - t0 if hit.any() else np.nan
+        if hit.any():
+            k = int(np.argmax(hit))
+            out["patch_detect_m_in"] = a["s"][k] - a["s"][first_in]       # metres into the patch
+            out["patch_v_detect_kmh"] = 3.6 * a["v"][k]
+        out["patch_v_min_kmh"] = 3.6 * a["v"][ins].min()
+        out["patch_mu_hat_after"] = a["mu_hat"][min(int(np.argmax(hit)) + 20, len(ins) - 1)] if hit.any() else np.nan
+        out["patch_ratio_min"] = np.nanmin(a["grip_ratio"][ins]) if np.isfinite(a["grip_ratio"][ins]).any() else np.nan
+        out["patch_max_ey"] = np.abs(a["e_y"][ins]).max()
+    return out
 
 
 def write_csv(fname, rows, fields=None):
@@ -163,6 +256,8 @@ def main():
     ap.add_argument("--gains", default="{}", help="JSON gain overrides, e.g. '{\"gamma\": 0}'")
     ap.add_argument("--tag", default="", help="suffix for result names, e.g. _s1")
     ap.add_argument("--noise-seed", type=int, default=0)
+    ap.add_argument("--envelope", default="none", choices=["none", "react", "probe"],
+                    help="grip-aware envelope on top of the controller (needs results/tyre_map.json)")
     args = ap.parse_args()
 
     client = connect(C.HOST, C.PORT)
@@ -175,10 +270,11 @@ def main():
         for sc_name in args.scenarios:
             sc = SCENARIOS[sc_name]
             for ctrl_name in args.controllers:
-                label = ctrl_name + args.tag
+                label = ctrl_name + (f"_{args.envelope}" if args.envelope != "none" else "") + args.tag
                 print(f"\n=== {sc_name} | {label} ===")
                 rng = np.random.default_rng(args.noise_seed)  # identical noise sequence for every controller
-                rows, status = run_one(world, path, ctrl_name, sc, rng, args.spectator, json.loads(args.gains))
+                rows, status = run_one(world, path, ctrl_name, sc, rng, args.spectator, json.loads(args.gains),
+                                       envelope=args.envelope)
                 write_csv(os.path.join(C.RESULTS_DIR, sc_name, f"{label}.csv"), rows, FIELDS)
                 m = summarize(rows, status, path, label, sc)
                 print(f"  {status}, {m['completion_pct']}% | RMS e_y {m['rms_ey']:.3f} m | "
