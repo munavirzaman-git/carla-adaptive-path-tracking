@@ -10,3 +10,4 @@ results/*
 !results/summary.csv
 !results/reference_town03.npz
 !results/final/
+media/video/*/
