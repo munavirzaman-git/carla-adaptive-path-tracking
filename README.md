@@ -76,6 +76,10 @@ adaptation worth it compared with well-tuned geometric and model-predictive cont
   <br><sub>Replay of the logged runs: position on the route, cross-track error and steering for three controllers.</sub>
 </p>
 
+**New: grip-aware speed envelope.** No envelope vs probing envelope on a wet corner ([details](#-friction-awareness-extension)):
+
+![Probing envelope vs no envelope on a wet corner](media/video/wet_corner_long.gif)
+
 ## 💡 Key findings
 
 | | Finding |
@@ -259,33 +263,7 @@ python record_demo.py -s combined -c stanley adaptive_mrac_rob_prev     # your o
 ```
 </details>
 
-## ⚠️ Limitations
-
-> [!WARNING]
-> - **One route, one vehicle**: all results come from a single 606 m Town03 route.
-> - **Simulator grip**: CARLA's default grip (≈ 2.2 g) is about twice a real car's, so "wet"/"icy"
->   are relative friction reductions. Realistic wet and snow `tire_friction` also removes cornering
->   stiffness and traction; the car could not complete Town03, so those scenarios are excluded.
-> - **Kinematic error model**: tyre slip is absorbed into θ̂ rather than modelled.
-> - **Friction limit**: MRAC and MPC both assume a linear plant without a grip limit, so both fail past peak tyre force.
-> - **MPC model**: kinematic, with lag absorbed into the calibrated gain; a dynamic bicycle model with an explicit steering lag state is the next step.
-> - **Preview–adaptation interaction**: with curvature preview, θ̂ drifts below its calibrated value on
->   calm roads (3.84–4.01 m), making MRAC-RP's adaptation 20–28 % worse than holding θ̂ fixed there.
-
-## 🔭 Future work
-
-Friction-aware MPC with grip constraints · dynamic-bicycle error model with tyre slip · CARLA's Project Chrono vehicle dynamics for realistic
-low-grip roads · friction-limit-aware adaptation · μ-split and sudden ice patches to measure
-adaptation speed · multiple towns and routes · ROS 2 nodes.
-
-## 👤 Author
-
-**Munavir Zaman P K** · [GitHub](https://github.com/munavirzaman-git) ·
-ORCID [0009-0001-4537-6234](https://orcid.org/0009-0001-4537-6234)
-
-Released under the [MIT License](LICENSE).
-
-## Friction awareness (extension)
+## 🧊 Friction awareness (extension)
 
 The controllers above adapt to the steering response, not to grip. This extension detects a
 sudden low-grip patch online and limits speed to the grip that is left. Full write-up:
@@ -313,3 +291,28 @@ Full videos with live grip estimate: [wet patch](media/video/wet_corner_long.mp4
 
 Numbers: [`results/final/tables_friction.md`](results/final/tables_friction.md).
 
+## ⚠️ Limitations
+
+> [!WARNING]
+> - **One route, one vehicle**: all results come from a single 606 m Town03 route.
+> - **Simulator grip**: CARLA's default grip (≈ 2.2 g) is about twice a real car's, so "wet"/"icy"
+>   are relative friction reductions. Realistic wet and snow `tire_friction` also removes cornering
+>   stiffness and traction; the car could not complete Town03, so those scenarios are excluded.
+> - **Kinematic error model**: tyre slip is absorbed into θ̂ rather than modelled.
+> - **Friction limit**: MRAC and MPC both assume a linear plant without a grip limit, so both fail past peak tyre force.
+> - **MPC model**: kinematic, with lag absorbed into the calibrated gain; a dynamic bicycle model with an explicit steering lag state is the next step.
+> - **Preview–adaptation interaction**: with curvature preview, θ̂ drifts below its calibrated value on
+>   calm roads (3.84–4.01 m), making MRAC-RP's adaptation 20–28 % worse than holding θ̂ fixed there.
+
+## 🔭 Future work
+
+Friction-aware MPC with grip constraints · dynamic-bicycle error model with tyre slip · CARLA's Project Chrono vehicle dynamics for realistic
+low-grip roads · friction-limit-aware adaptation · μ-split and sudden ice patches to measure
+adaptation speed · multiple towns and routes · ROS 2 nodes.
+
+## 👤 Author
+
+**Munavir Zaman P K** · [GitHub](https://github.com/munavirzaman-git) ·
+ORCID [0009-0001-4537-6234](https://orcid.org/0009-0001-4537-6234)
+
+Released under the [MIT License](LICENSE).
