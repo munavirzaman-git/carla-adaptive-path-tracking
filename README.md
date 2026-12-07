@@ -284,3 +284,32 @@ adaptation speed · multiple towns and routes · ROS 2 nodes.
 ORCID [0009-0001-4537-6234](https://orcid.org/0009-0001-4537-6234)
 
 Released under the [MIT License](LICENSE).
+
+## Friction awareness (extension)
+
+The controllers above adapt to the steering response, not to grip. This extension detects a
+sudden low-grip patch online and limits speed to the grip that is left. Full write-up:
+[`docs/FRICTION.md`](docs/FRICTION.md).
+
+- **CARLA low grip collapses the steering response** rather than capping tyre force, so a
+  residual monitor against a dry-road response map detects it: no false alarms on dry runs, ice
+  detected 0.25–0.3 s after turn-in, wet 0.5–0.8 s.
+- **Probing finds grip loss sooner on every patch.** Small steering excitation on straights
+  before a corner detected the wet patch 21 m in (reactive: 51 m) and the ice patch 8 m in
+  (reactive: 49 m).
+- **Grip estimate within the patch range:** 0.36–0.45 g after detection on 0.22–0.45 g patches.
+  The probing envelope stopped safely on the long wet patch, where both other modes left the road.
+- **Detection mid-corner is too late.** On the short wet patch and on ice the car still left the
+  road: speed must be limited before grip is verified, not after.
+
+![Probing envelope vs no envelope on a wet corner](media/video/wet_corner_long.gif)
+
+Full videos with live grip estimate: [wet patch](media/video/wet_corner_long.mp4) ·
+[ice patch](media/video/ice_corner_long.mp4)
+
+![Grip-loss detection](results/final/fig8_friction_estimation.png)
+
+![Grip-aware envelope](results/final/fig9_grip_envelope.png)
+
+Numbers: [`results/final/tables_friction.md`](results/final/tables_friction.md).
+
