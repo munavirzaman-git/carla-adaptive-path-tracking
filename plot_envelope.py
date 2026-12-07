@@ -135,12 +135,12 @@ def main():
         for ax in (spd, grip, err):
             style(ax)
         if j == 0:
-            spd.legend(loc="lower left", fontsize=8, frameon=False)
+            spd.legend(loc="upper left", fontsize=8, frameon=False)
             grip.legend(loc="lower left", fontsize=8, frameon=False)
             spd.text(0.99, 0.97, "dot: grip loss detected", transform=spd.transAxes, ha="right",
                      va="top", color=INK2, fontsize=8)
-            err.text(0.01, 0.97, "×: left the road (|e_y| ≥ 5 m)", transform=err.transAxes,
-                     va="top", color=INK2, fontsize=8)
+            err.text(0.01, 0.03, "×: left the road (|e_y| ≥ 5 m)", transform=err.transAxes,
+                     va="bottom", color=INK2, fontsize=8)
     fig.suptitle("Probing finds low grip earlier, but grip found mid-corner comes too late to stop the slide",
                  color=INK, fontsize=12, x=0.01, ha="left")
     fig.tight_layout()
