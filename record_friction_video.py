@@ -2,8 +2,12 @@
 
 Two stages, so the HUD can be changed without running CARLA again:
 
-    # 1. record (CARLA running): chase-camera frames + per-frame data -> media/video/<scenario>/<mode>/
+    # 1. record (CARLA running): camera frames + per-frame data -> media/video/<scenario>/<mode>/
     python record_friction_video.py record -s wet_corner_long ice_corner_long -m none probe
+
+    Default look is "real": winter/rain weather matched to the patch, no debug drawings, 1080p,
+    cinematic chase camera. For the best image start CARLA with -quality-level=Epic.
+    --look debug restores the blue patch box and hatching; --view chase|drone|hood.
 
     # 2. render (no CARLA): HUD, side by side, title/end cards -> media/video/<scenario>.mp4 and .gif
     python record_friction_video.py render -s wet_corner_long ice_corner_long -m none probe
@@ -23,13 +27,77 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 OUT = os.path.join("media", "video")
-W, H, FPS = 960, 540, 20                  # camera size; 20 fps = one frame per 0.05 s control step
+W, H, FPS = 1920, 1080, 20                # camera size; 20 fps = one frame per 0.05 s control step
 MODES = {"none": ("No envelope", (0, 184, 148)),
          "react": ("Reactive envelope", (244, 114, 48)),
          "probe": ("Probing envelope", (37, 125, 224))}
 RED, GREEN, PATCH_BLUE = (236, 70, 71), (10, 172, 35), (132, 185, 243)
 INK, SUB, PANEL = (239, 239, 239), (170, 170, 170), (17, 21, 28)
 MU_DRY = 2.24
+
+# Weather per patch type (visual only; grip comes from the friction trigger). CARLA has no snow or
+# frost shader, so ice is shown the way black ice looks in real life: a cold, overcast, low-sun
+# day with a damp, glossy road and no visible warning. Wet is light rain with standing water.
+LOOKS = {   # (CARLA preset for a natural sky, overrides)
+    "ice": ("CloudyNoon", dict(cloudiness=80.0, precipitation=0.0, precipitation_deposits=0.0,
+                               sun_altitude_angle=20.0, fog_density=6.0, fog_distance=50.0, wetness=40.0)),
+    "wet": ("MidRainyNoon", dict(precipitation=40.0, precipitation_deposits=50.0, wetness=80.0,
+                                 fog_density=6.0, fog_distance=50.0)),
+}
+# Cameras. "follow" views act like a second car driving the route behind: they stay on the lane
+# (only partly following the car sideways) and keep looking at the car, so a slide shows as the
+# car rotating and leaving the lane, as in real dashcam footage. hood = rigid bonnet camera.
+#          kind      back[m] up[m] lateral-follow  fov
+VIEWS = {"chase": ("follow", 8.0, 2.3, 0.15, 75),
+         "drone": ("follow", 15.0, 8.0, 0.25, 75),
+         "hood": ("rigid", -1.2, 1.45, 0.0, 85)}
+
+
+class FollowCam:
+    """Camera pose from a virtual follower on the reference path, smoothed like a real driver."""
+
+    def __init__(self, carla, path, back, up, k_lat):
+        self.carla, self.path, self.back, self.up, self.k = carla, path, back, up, k_lat
+        self.p = None
+
+    def pose(self, row, car_z):
+        P = self.path
+        i_car = min(int(np.searchsorted(P.s, row["s"])), P.n - 1)
+        i_cam = min(int(np.searchsorted(P.s, max(row["s"] - self.back, 0.0))), P.n - 1)
+        off = np.array([row["x"] - P.x[i_car], row["y"] - P.y[i_car]])          # car's offset from the lane
+        tgt = np.array([P.x[i_cam], P.y[i_cam]]) + self.k * off
+        short = self.back - row["s"]                                             # route start: extend backwards
+        if short > 0:
+            tgt -= short * np.array([math.cos(P.psi[0]), math.sin(P.psi[0])])
+        self.p = tgt if self.p is None else self.p + 0.25 * (tgt - self.p)       # follower lag
+        dx, dy = row["x"] - self.p[0], row["y"] - self.p[1]
+        dist = max(math.hypot(dx, dy), 1.0)
+        # look half down the road, half at the car: a car leaving its lane drifts across the frame
+        road = P.psi[i_cam]
+        yaw = road + 0.5 * math.atan2(math.sin(math.atan2(dy, dx) - road), math.cos(math.atan2(dy, dx) - road))
+        self.yaw = yaw if getattr(self, "yaw", None) is None else self.yaw + 0.3 * math.atan2(
+            math.sin(yaw - self.yaw), math.cos(yaw - self.yaw))
+        z = car_z + self.up
+        c = self.carla                                                           # CARLA is left-handed: y -> -y
+        return c.Transform(c.Location(x=float(self.p[0]), y=float(-self.p[1]), z=float(z)),
+                           c.Rotation(yaw=float(-math.degrees(self.yaw)),
+                                      pitch=float(-math.degrees(math.atan2(self.up - 1.0, dist)))))
+
+
+def set_look(world, carla, kind):
+    base, over = LOOKS[kind]
+    p = getattr(carla.WeatherParameters, base)
+    w = carla.WeatherParameters()
+    for k in dir(p):                         # copy the preset, then override
+        if not k.startswith("_") and isinstance(getattr(p, k), (int, float)):
+            try:
+                setattr(w, k, getattr(p, k))
+            except Exception:
+                pass
+    for k, v in over.items():
+        if hasattr(w, k):                    # older builds lack some fields
+            setattr(w, k, v)
+    world.set_weather(w)
 
 
 # ----------------------------------------------------------------------------- recording (CARLA)
@@ -42,33 +110,54 @@ def record(args):
 
     client = connect(C.HOST, C.PORT)
     world = load_town(client, C.TOWN)
+    if args.look == "real":
+        world = client.reload_world()         # clears debug drawings left by earlier runs
+        orig_spawn = R.spawn_friction_patch    # keep the friction trigger, drop its blue box
+        R.spawn_friction_patch = lambda w, b, tf, draw=True, life=900.0: orig_spawn(w, b, tf, draw=False)
     original = enable_sync(world, C.DT)
     try:
         world.tick()
         path = R.get_reference(world, argparse.Namespace(new_route=False, seed=C.ROUTE_SEED, start=None, goal=None))
-        draw_path(world, path)
+        if args.look == "debug":
+            draw_path(world, path)
+        kind_v, back, up, k_lat, fov = VIEWS[args.view]
         for sc_name in args.scenarios:
             sc = SCENARIOS[sc_name]
             boxes = R.patch_boxes(path, sc)
-            for b in boxes:                       # ground hatch so the patch reads on camera
-                draw_patch_ground(world, carla, b)
+            kind = "ice" if boxes and boxes[0]["mu"] < 0.3 else "wet"
+            if args.look == "debug":
+                for b in boxes:                   # ground hatch so the patch reads on camera
+                    draw_patch_ground(world, carla, b)
             for mode in args.modes:
                 d = os.path.join(OUT, sc_name, mode)
                 shutil.rmtree(d, ignore_errors=True)
                 os.makedirs(d)
                 print(f"\n=== recording {sc_name} | stanley + {mode} ===")
-                cam = {"actor": None, "q": queue.Queue(), "n": 0}
+                cam = {"actor": None, "q": queue.Queue(), "n": 0,
+                       "follow": FollowCam(carla, path, back, up, k_lat) if kind_v == "follow" else None}
                 rows = []
 
                 def hook(veh, st, row, info, cam=cam, rows=rows, d=d):
-                    if cam["actor"] is None:      # attach the chase camera on the first step
+                    if cam["actor"] is None:      # weather + camera on the first step
+                        if args.look == "real":
+                            set_look(world, carla, kind)
                         bp = world.get_blueprint_library().find("sensor.camera.rgb")
-                        bp.set_attribute("image_size_x", str(W)); bp.set_attribute("image_size_y", str(H))
-                        bp.set_attribute("fov", "90")
-                        tf = carla.Transform(carla.Location(x=-args.back, z=args.up), carla.Rotation(pitch=-args.pitch))
-                        cam["actor"] = world.spawn_actor(bp, tf, attach_to=veh)
+                        for k, v in (("image_size_x", W), ("image_size_y", H), ("fov", fov),
+                                     ("motion_blur_intensity", 0.35), ("motion_blur_max_distortion", 0.2),
+                                     ("bloom_intensity", 0.5), ("lens_flare_intensity", 0.15),
+                                     ("chromatic_aberration_intensity", 0.15)):
+                            if bp.has_attribute(k):
+                                bp.set_attribute(k, str(v))
+                        if cam["follow"] is not None:
+                            tf = cam["follow"].pose(row, veh.get_location().z)
+                            cam["actor"] = world.spawn_actor(bp, tf)
+                        else:
+                            tf = carla.Transform(carla.Location(x=-back, z=up), carla.Rotation(pitch=-4.0))
+                            cam["actor"] = world.spawn_actor(bp, tf, attach_to=veh)
                         cam["actor"].listen(cam["q"].put)
                         return False
+                    if cam["follow"] is not None:   # pose for the next frame
+                        cam["actor"].set_transform(cam["follow"].pose(row, veh.get_location().z))
                     frame = world.get_snapshot().frame
                     img = None
                     try:
@@ -135,10 +224,19 @@ def box(dr, xy, alpha=170):
 
 def hud(img, r, mode, k, end_status=None, detect_at=None):
     """Overlay the live HUD on one frame (RGB PIL image, any size; laid out for 960 x 540)."""
-    s = img.width / 960.0
+    s = img.width / 960.0 * (0.7 if img.width >= 1600 else 1.0)   # slimmer HUD on full-screen video
     ov = Image.new("RGBA", img.size, (0, 0, 0, 0))
     dr = ImageDraw.Draw(ov)
-    P = lambda *v: tuple(int(round(x * s)) for x in v)
+
+    def P(*v):
+        """Layout coords (960 x 540 design) -> pixels; right/bottom elements stay anchored to the edge."""
+        out = []
+        for i, c in enumerate(v):
+            if i % 2 == 0:
+                out.append(c * s if c < 268 else img.width - (960 - c) * s)   # grip panel + clock: right
+            else:
+                out.append(c * s if c < 270 else img.height - (540 - c) * s)
+        return tuple(int(round(c)) for c in out)
     name, col = MODES[mode]
     f_s, f_m, f_l, f_xl = font(int(15 * s)), font(int(18 * s), True), font(int(34 * s), True), font(int(46 * s), True)
 
@@ -235,6 +333,42 @@ def detect_distance(rows):
     return None if s_in is None or s_det is None else max(0.0, s_det - s_in)
 
 
+RESULT = {"stopped_safe": ("stopped safely", GREEN), "off_track": ("left the road", RED),
+          "completed": ("completed", GREEN)}
+
+
+def encoder(exe, size, out):
+    cmd = [exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}",
+           "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+           "-pix_fmt", "yuv420p", "-movflags", "+faststart", out]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    return p, (lambda im: p.stdin.write(np.asarray(im, dtype=np.uint8).tobytes()))
+
+
+def run_frames(sc, r, det, size, k0=0, k1=None):
+    """HUD frames of one run, scaled to size, then a held end frame (2.5 s)."""
+    n = r["frames"]
+    k1 = n if k1 is None else k1
+    for k in range(k0, k1):
+        row = r["rows"][k]
+        im = Image.open(os.path.join(OUT, sc, r["mode"], f"{k:05d}.jpg")).convert("RGB").resize(size)
+        yield hud(im, row, r["mode"], k, r["status"] if k == n - 1 else None,
+                  det if (row.get("fe_ident") or 0) > 0 else None)
+
+
+def side_frames(sc, runs, detect, pw, ph, k0=0):
+    """Runs side by side, time-aligned; a finished run holds its end frame."""
+    nframes, hold = max(r["frames"] for r in runs), int(2.5 * FPS)
+    gens = [run_frames(sc, r, d, (pw, ph), min(k0, r["frames"] - 1)) for r, d in zip(runs, detect)]
+    last = [None] * len(runs)
+    for _ in range(max(k0, 0), nframes + hold):
+        canvas = Image.new("RGB", (pw * len(runs), ph), PANEL)
+        for j, g in enumerate(gens):
+            last[j] = next(g, last[j])
+            canvas.paste(last[j], (j * pw, 0))
+        yield canvas
+
+
 def render(args):
     exe = ffmpeg_exe()
     for sc in args.scenarios:
@@ -248,47 +382,40 @@ def render(args):
         if not runs:
             continue
         n = len(runs)
-        pw = 1920 // n if n > 1 else 1280
-        ph = pw * 9 // 16
-        size = (pw * n, ph)
         mu = runs[0]["patch_mu"][0] if runs[0]["patch_mu"] else None
         kind = "ice" if mu is not None and mu < 0.3 else "wet"
         detect = [detect_distance(r["rows"]) for r in runs]
-        nframes = max(r["frames"] for r in runs)
-        hold = int(2.5 * FPS)
+        seq = args.layout == "seq" or n == 1
+        size = (1920, 1080) if seq else (1920, (1920 // n) * 9 // 16)
 
         out = os.path.join(OUT, f"{sc}.mp4")
-        cmd = [exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}",
-               "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-               "-pix_fmt", "yuv420p", "-movflags", "+faststart", out]
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        put = lambda im: p.stdin.write(np.asarray(im, dtype=np.uint8).tobytes())
-
-        title = card(size, f"Low-grip {kind} patch on a corner",
-                     [(" vs ".join(MODES[r['mode']][0] for r in runs), INK),
-                      (f"CARLA Town03 · Tesla Model 3 · Stanley steering · true grip on patch ≈ {mu:.2f} g"
-                       if mu else "CARLA Town03 · Tesla Model 3 · Stanley steering", SUB)])
+        p, put = encoder(exe, size, out)
+        sub = (f"CARLA Town03 · Tesla Model 3 · Stanley steering · true grip on patch ≈ {mu:.2f} g"
+               if mu else "CARLA Town03 · Tesla Model 3 · Stanley steering")
+        what = "black ice" if kind == "ice" else "wet"
+        title = card(size, f"Hidden {what} patch on a corner",
+                     [(" vs ".join(MODES[r["mode"]][0] for r in runs), INK), (sub, SUB)])
         for _ in range(int(2.5 * FPS)):
             put(title)
-
-        last = [None] * n
-        for k in range(nframes + hold):
-            canvas = Image.new("RGB", size, PANEL)
-            for j, r in enumerate(runs):
-                i = min(k, r["frames"] - 1)
-                ended = k >= r["frames"] - 1
-                row = r["rows"][i]
-                det = detect[j] if (row.get("fe_ident") or 0) > 0 else None
-                if last[j] is None or not (ended and last[j][0] == i):
-                    im = Image.open(os.path.join(OUT, sc, r["mode"], f"{i:05d}.jpg")).convert("RGB").resize((pw, ph))
-                    last[j] = (i, hud(im, row, r["mode"], i, r["status"] if ended else None, det))
-                canvas.paste(last[j][1], (j * pw, 0))
-            put(canvas)
+        if seq:
+            for i, (r, d) in enumerate(zip(runs, detect)):
+                name, col = MODES[r["mode"]]
+                c = card(size, f"Run {i + 1} of {n}: {name}", [("same corner, same patch, same start", SUB)])
+                for _ in range(int(1.5 * FPS)):
+                    put(c)
+                im = None
+                for im in run_frames(sc, r, d, size):
+                    put(im)
+                for _ in range(int(2.5 * FPS)):
+                    put(im)
+        else:
+            pw = 1920 // n
+            for im in side_frames(sc, runs, detect, pw, pw * 9 // 16):
+                put(im)
 
         lines = []
         for r, dd in zip(runs, detect):
-            res = {"stopped_safe": "stopped safely", "off_track": "left the road", "completed": "completed"}.get(
-                r["status"], r["status"])
+            res = RESULT.get(r["status"], (r["status"], INK))[0]
             det = f"grip loss found {dd:.0f} m into the patch" if dd is not None else "grip loss not detected"
             lines.append((f"{MODES[r['mode']][0]}: {det}, {res}", MODES[r["mode"]][1]))
         lines.append(("Probing measures grip on the straight before the corner, where it is still cheap.", SUB))
@@ -298,16 +425,20 @@ def render(args):
         p.stdin.close(); p.wait()
         print(f"-> {out}")
 
-        if not args.no_gif:                     # short README GIF: from 3 s before the patch to the end
+        if not args.no_gif and n > 1:           # README GIF: side by side, from 3 s before the patch
             k_in = min(next((i for i, row in enumerate(r["rows"]) if (row.get("in_patch") or 0) > 0), 0)
                        for r in runs)
-            t0 = 2.5 + max(0, k_in - 3 * FPS) / FPS
-            dur = (nframes + hold) / FPS - (t0 - 2.5)
+            pw = 480
+            tmp = os.path.join(OUT, f"{sc}_gif.mp4")
+            gp, gput = encoder(exe, (pw * n, pw * 9 // 16), tmp)
+            for im in side_frames(sc, runs, detect, pw, pw * 9 // 16, max(0, k_in - 3 * FPS)):
+                gput(im)
+            gp.stdin.close(); gp.wait()
             gif = os.path.join(OUT, f"{sc}.gif")
-            gw = 960 if n > 1 else 640
-            vf = f"fps=12,scale={gw}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer"
-            subprocess.run([exe, "-y", "-loglevel", "error", "-ss", f"{t0:.2f}", "-t", f"{dur:.2f}", "-i", out,
-                            "-vf", vf, gif], check=True)
+            vf = ("fps=10,split[a][b];[a]palettegen=max_colors=96[p];"
+                  "[b][p]paletteuse=dither=bayer:bayer_scale=3")
+            subprocess.run([exe, "-y", "-loglevel", "error", "-i", tmp, "-vf", vf, gif], check=True)
+            os.remove(tmp)
             print(f"-> {gif}  ({os.path.getsize(gif) / 1e6:.1f} MB)")
 
 
@@ -316,9 +447,11 @@ def main():
     ap.add_argument("stage", choices=["record", "render", "both"])
     ap.add_argument("-s", "--scenarios", nargs="+", default=["wet_corner_long"])
     ap.add_argument("-m", "--modes", nargs="+", default=["none", "probe"], choices=list(MODES))
-    ap.add_argument("--back", type=float, default=10.0, help="chase camera distance behind the car [m]")
-    ap.add_argument("--up", type=float, default=5.0, help="chase camera height [m]")
-    ap.add_argument("--pitch", type=float, default=17.0, help="chase camera downward pitch [deg]")
+    ap.add_argument("--look", choices=["real", "debug"], default="real",
+                    help="real: matched weather, no debug drawings; debug: blue patch box and hatching")
+    ap.add_argument("--view", choices=list(VIEWS), default="chase")
+    ap.add_argument("--layout", choices=["seq", "side"], default="seq",
+                    help="seq: each run full screen one after another; side: side by side")
     ap.add_argument("--no-gif", action="store_true")
     args = ap.parse_args()
     if args.stage in ("record", "both"):
