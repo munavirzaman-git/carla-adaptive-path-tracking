@@ -290,6 +290,11 @@ Full videos with live grip estimate: [wet patch](media/video/wet_corner_long.mp4
   <br><sub>▶ <b>Watch in 1440p / 60 fps on YouTube</b>: hidden wet patch, no envelope vs probing envelope</sub>
 </p>
 
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=xZJ1qVdXsiA"><img src="https://img.youtube.com/vi/xZJ1qVdXsiA/maxresdefault.jpg" width="80%" alt="Watch in 1440p on YouTube: black ice"></a>
+  <br><sub>▶ <b>Watch in 1440p / 60 fps on YouTube</b>: black ice, no envelope vs probing envelope</sub>
+</p>
+
 ![Grip-loss detection](results/final/fig8_friction_estimation.png)
 
 ![Grip-aware envelope](results/final/fig9_grip_envelope.png)
