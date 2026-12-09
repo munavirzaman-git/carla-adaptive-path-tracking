@@ -11,3 +11,4 @@ results/*
 !results/reference_town03.npz
 !results/final/
 media/video/*/
+media/video/*_hq.mp4
