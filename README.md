@@ -285,6 +285,11 @@ sudden low-grip patch online and limits speed to the grip that is left. Full wri
 Full videos with live grip estimate: [wet patch](media/video/wet_corner_long.mp4) ·
 [ice patch](media/video/ice_corner_long.mp4)
 
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=Mjd8vDdHISk"><img src="https://img.youtube.com/vi/Mjd8vDdHISk/maxresdefault.jpg" width="80%" alt="Watch in 1440p on YouTube: hidden wet patch"></a>
+  <br><sub>▶ <b>Watch in 1440p / 60 fps on YouTube</b>: hidden wet patch, no envelope vs probing envelope</sub>
+</p>
+
 ![Grip-loss detection](results/final/fig8_friction_estimation.png)
 
 ![Grip-aware envelope](results/final/fig9_grip_envelope.png)
