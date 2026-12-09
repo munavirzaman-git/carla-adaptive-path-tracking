@@ -12,3 +12,5 @@ results/*
 !results/final/
 media/video/*/
 media/video/*_hq.mp4
+media/videos/_frames/
+media/videos/*_hq.mp4

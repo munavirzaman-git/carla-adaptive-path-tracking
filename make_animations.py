@@ -2,7 +2,14 @@
 and animated GIFs built from the logged runs in results/.
 
     python make_animations.py            -> media/*.png, media/gifs/*.gif
+    python make_animations.py --hq       -> also media/videos/anim_*.mp4 (sharp 1080p-class MP4s)
+
+Animations are rendered through ffmpeg: a sharp MP4 first, then a palette-optimised GIF from it
+(much sharper than matplotlib's PillowWriter at the same file size).
 """
+import argparse
+import shutil
+import subprocess
 import os
 
 import matplotlib
@@ -10,7 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.animation import FuncAnimation, PillowWriter
+from matplotlib.animation import FFMpegWriter, FuncAnimation
 from matplotlib.collections import LineCollection
 
 import config as C
@@ -18,6 +25,31 @@ from reference_path import ReferencePath
 
 OUT = "media"
 GIFS = os.path.join(OUT, "gifs")
+VIDS = os.path.join(OUT, "videos")
+HQ = False
+DPI_GIF, DPI_HQ, FPS = 100, 160, 15
+
+
+def save_anim(anim, fig, fname):
+    """Render the animation to MP4 with ffmpeg, then a palette GIF from it; with HQ also keep a
+    high-resolution MP4 in media/videos/anim_<name>.mp4."""
+    exe = shutil.which("ffmpeg")
+    if exe is None:
+        raise SystemExit("ffmpeg not found on PATH")
+    base = os.path.splitext(os.path.basename(fname))[0]
+    tmp = os.path.join(GIFS, f"_{base}.mp4")
+    w = FFMpegWriter(fps=FPS, codec="libx264", extra_args=["-pix_fmt", "yuv420p", "-crf", "12", "-preset", "slow"])
+    anim.save(tmp, writer=w, dpi=DPI_GIF, savefig_kwargs={"facecolor": BG})
+    vf = ("fps=%d,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];"
+          "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" % FPS)
+    subprocess.run([exe, "-y", "-loglevel", "error", "-i", tmp, "-vf", vf, fname], check=True)
+    os.remove(tmp)
+    if HQ:
+        os.makedirs(VIDS, exist_ok=True)
+        hq = os.path.join(VIDS, f"anim_{base}.mp4")
+        w = FFMpegWriter(fps=FPS, codec="libx264", extra_args=["-pix_fmt", "yuv420p", "-crf", "16", "-preset", "slow"])
+        anim.save(hq, writer=w, dpi=DPI_HQ, savefig_kwargs={"facecolor": BG})
+        print(f"  {hq}  ({os.path.getsize(hq) / 1e6:.1f} MB)")
 BG, PANEL, GRID, TXT, SUB = "#0d1117", "#161b22", "#30363d", "#e6edf3", "#8b949e"
 COL = {"pure_pursuit": "#4C9BE8", "stanley": "#FF9F1C", "adaptive_mrac_rob": "#2EC4B6",
        "adaptive_mrac_rob_prev": "#7BD389", "adaptive_mrac_cal": "#FF5E78",
@@ -78,7 +110,7 @@ def banner(path):
     colored_route(axr, path, v, "plasma", lw=6)
     axr.plot(path.x[0], path.y[0], "o", ms=11, color="#7BD389", mec="white", mew=1.5)
     axr.plot(path.x[-1], path.y[-1], "s", ms=10, color="#FF5E78", mec="white", mew=1.5)
-    fig.savefig(os.path.join(OUT, "banner.png"), dpi=110, facecolor=BG)
+    fig.savefig(os.path.join(OUT, "banner.png"), dpi=160, facecolor=BG)
     plt.close(fig)
 
 
@@ -95,7 +127,7 @@ def route_map(path):
         ax.plot(path.x[-1], path.y[-1], "s", ms=9, color="#FF5E78", mec="white", mew=1.5, label="finish")
         ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=TXT, loc="lower right", fontsize=9)
     fig.suptitle(f"Town03 reference route: {path.length:.0f} m, {path.n} points", color=TXT, fontsize=14)
-    fig.savefig(os.path.join(OUT, "route_map.png"), dpi=110, facecolor=BG, bbox_inches="tight")
+    fig.savefig(os.path.join(OUT, "route_map.png"), dpi=160, facecolor=BG, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -134,12 +166,12 @@ def scoreboard():
     cb.ax.tick_params(colors=SUB); cb.outline.set_edgecolor(GRID)
     cb.set_label("RMS cross-track error / best in scenario", color=SUB)
     ax.set_title("Scoreboard: RMS cross-track error [m]   (★ = best)", color=TXT, fontsize=13, pad=40)
-    fig.savefig(os.path.join(OUT, "scoreboard.png"), dpi=110, facecolor=BG, bbox_inches="tight")
+    fig.savefig(os.path.join(OUT, "scoreboard.png"), dpi=160, facecolor=BG, bbox_inches="tight")
     plt.close(fig)
 
 
 # ----------------------------------------------------------------------------- animations
-def tracking_gif(path, sc, ctrls, fname, title, frames=140, fps=12):
+def tracking_gif(path, sc, ctrls, fname, title, frames=200, fps=FPS):
     runs = {c: run(sc, c) for c in ctrls}
     runs = {c: d for c, d in runs.items() if d is not None and len(d) > 2}
     if not runs:
@@ -186,13 +218,12 @@ def tracking_gif(path, sc, ctrls, fname, title, frames=140, fps=12):
             dl.set_data(d.s.values[:k + 1], d.delta_deg.values[:k + 1])
         clock.set_text(f"t = {t:5.1f} s")
 
-    FuncAnimation(fig, update, frames=len(times)).save(fname, writer=PillowWriter(fps=fps), dpi=72,
-                                                        savefig_kwargs={"facecolor": BG})
+    save_anim(FuncAnimation(fig, update, frames=len(times)), fig, fname)
     plt.close(fig)
     print(f"  {fname}  ({os.path.getsize(fname) / 1e6:.1f} MB)")
 
 
-def adaptation_gif(path, fname, frames=110, fps=12):
+def adaptation_gif(path, fname, frames=160, fps=FPS):
     scen = [("nominal", "#8b949e"), ("high_speed", "#4C9BE8"), ("noisy_delayed", "#B392F0"),
             ("steer_map_error", "#FF9F1C"), ("icy_push", "#2EC4B6"), ("combined", "#FF5E78")]
     runs = [(s, col, run(s, "adaptive_mrac_rob")) for s, col in scen]
@@ -222,13 +253,16 @@ def adaptation_gif(path, fname, frames=110, fps=12):
             ln.set_data(d.s.values[:k], d.theta.values[:k])
             dot.set_data([d.s.values[k - 1]], [d.theta.values[k - 1]])
 
-    FuncAnimation(fig, update, frames=frames).save(fname, writer=PillowWriter(fps=fps), dpi=72,
-                                                    savefig_kwargs={"facecolor": BG})
+    save_anim(FuncAnimation(fig, update, frames=frames), fig, fname)
     plt.close(fig)
     print(f"  {fname}  ({os.path.getsize(fname) / 1e6:.1f} MB)")
 
 
 def main():
+    global HQ
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hq", action="store_true", help="also write high-resolution MP4s to media/videos/")
+    HQ = ap.parse_args().hq
     os.makedirs(GIFS, exist_ok=True)
     path = ReferencePath.load(C.REF_FILE)
     print("static images"); banner(path); route_map(path); scoreboard()
