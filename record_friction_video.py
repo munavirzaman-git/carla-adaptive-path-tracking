@@ -102,6 +102,8 @@ def set_look(world, carla, kind):
 
 # ----------------------------------------------------------------------------- recording (CARLA)
 def record(args):
+    global W, H
+    W, H = (int(v) for v in args.res.lower().split("x"))
     import carla
     import config as C
     import run_experiments as R
@@ -167,7 +169,8 @@ def record(args):
                         if img is None:
                             return False
                     a = np.frombuffer(img.raw_data, dtype=np.uint8).reshape(img.height, img.width, 4)
-                    Image.fromarray(a[:, :, 2::-1]).save(os.path.join(d, f"{cam['n']:05d}.jpg"), quality=92)
+                    Image.fromarray(a[:, :, 2::-1]).save(os.path.join(d, f"{cam['n']:05d}.jpg"), quality=97,
+                                                         subsampling=0)
                     rows.append({k: clean(v) for k, v in row.items()})
                     cam["n"] += 1
                     return False
@@ -337,9 +340,14 @@ RESULT = {"stopped_safe": ("stopped safely", GREEN), "off_track": ("left the roa
           "completed": ("completed", GREEN)}
 
 
-def encoder(exe, size, out):
+def encoder(exe, size, out, hq=False, fps60=False):
+    """hq: near-transparent H.264 (CRF 16, slow preset, high profile) for upload to YouTube etc.
+    fps60: motion-interpolate 20 -> 60 fps for smoother playback."""
+    q = ["-preset", "slow", "-crf", "16", "-profile:v", "high", "-tune", "film"] if hq else \
+        ["-preset", "veryfast", "-crf", "20"]
+    vf = ["-vf", "minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:vsbmc=1"] if fps60 else []
     cmd = [exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}",
-           "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+           "-r", str(FPS), "-i", "-", *vf, "-c:v", "libx264", *q,
            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     return p, (lambda im: p.stdin.write(np.asarray(im, dtype=np.uint8).tobytes()))
@@ -386,10 +394,11 @@ def render(args):
         kind = "ice" if mu is not None and mu < 0.3 else "wet"
         detect = [detect_distance(r["rows"]) for r in runs]
         seq = args.layout == "seq" or n == 1
-        size = (1920, 1080) if seq else (1920, (1920 // n) * 9 // 16)
+        native = Image.open(os.path.join(OUT, sc, runs[0]["mode"], "00000.jpg")).size
+        size = native if seq else (1920, (1920 // n) * 9 // 16)
 
-        out = os.path.join(OUT, f"{sc}.mp4")
-        p, put = encoder(exe, size, out)
+        out = os.path.join(OUT, f"{sc}{'_hq' if args.hq else ''}.mp4")
+        p, put = encoder(exe, size, out, args.hq, args.fps60)
         sub = (f"CARLA Town03 · Tesla Model 3 · Stanley steering · true grip on patch ≈ {mu:.2f} g"
                if mu else "CARLA Town03 · Tesla Model 3 · Stanley steering")
         what = "black ice" if kind == "ice" else "wet"
@@ -453,6 +462,10 @@ def main():
     ap.add_argument("--layout", choices=["seq", "side"], default="seq",
                     help="seq: each run full screen one after another; side: side by side")
     ap.add_argument("--no-gif", action="store_true")
+    ap.add_argument("--res", default="1920x1080", help="record: camera resolution, e.g. 2560x1440 or 3840x2160")
+    ap.add_argument("--hq", action="store_true",
+                    help="render: high-quality master <scenario>_hq.mp4 (not for git: upload it, e.g. YouTube)")
+    ap.add_argument("--fps60", action="store_true", help="render: interpolate to 60 fps (slow)")
     args = ap.parse_args()
     if args.stage in ("record", "both"):
         record(args)
