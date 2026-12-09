@@ -37,6 +37,8 @@ adaptation worth it compared with well-tuned geometric and model-predictive cont
 
 ## 🎬 Demos
 
+**▶ Project highlight reel (75 s):** all controllers, failure modes and the grip-aware envelope in one video: [watch (720p)](media/videos/project_reel_720p.mp4)
+
 <p align="center">
   <img src="media/gifs/combined_chase_side_by_side.gif" alt="Stanley vs MRAC-RP, combined degradation" width="100%">
   <br><sub><b>combined</b> (low grip + load + steering-map error + noise + delay): Stanley (left) vs MRAC-RP (right).
